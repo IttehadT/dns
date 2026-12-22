@@ -3,6 +3,8 @@ package dns
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 )
@@ -123,6 +125,78 @@ func TestMultiEnvelopeXfr(t *testing.T) {
 	defer s.Shutdown()
 
 	axfrTestingSuite(t, addrstr)
+}
+
+func TestAXFRResponseError(t *testing.T) {
+	for _, rcode := range []int{RcodeServerFailure, RcodeNotAuth, RcodeRefused} {
+		for _, tc := range []struct {
+			name   string
+			prefix [][]RR
+			answer []RR
+		}{
+			{"first", nil, xfrTestData},
+			{"middle", [][]RR{{xfrSoa}}, []RR{xfrA}},
+			{"last", [][]RR{{xfrSoa}, {xfrA}}, []RR{xfrMX, xfrSoa}},
+			{"empty", [][]RR{{xfrSoa}}, nil},
+		} {
+			t.Run(RcodeToString[rcode]+"/"+tc.name, func(t *testing.T) {
+				serverErr := make(chan error, 1)
+				s, addr, _, err := RunLocalTCPServer("127.0.0.1:0", func(srv *Server) {
+					srv.Handler = HandlerFunc(func(w ResponseWriter, req *Msg) {
+						defer w.Close()
+						for _, answer := range tc.prefix {
+							response := new(Msg).SetReply(req)
+							response.Answer = answer
+							if err := w.WriteMsg(response); err != nil {
+								serverErr <- err
+								return
+							}
+						}
+						response := new(Msg).SetReply(req)
+						response.Rcode = rcode
+						response.Answer = tc.answer
+						serverErr <- w.WriteMsg(response)
+					})
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Shutdown()
+
+				tr := new(Transfer)
+				c, err := tr.In(new(Msg).SetAxfr("miek.nl."), addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var envelopes []*Envelope
+				for envelope := range c {
+					envelopes = append(envelopes, envelope)
+				}
+				if err := <-serverErr; err != nil {
+					t.Fatal(err)
+				}
+				if len(envelopes) != len(tc.prefix)+1 {
+					t.Fatalf("got %d envelopes, want %d", len(envelopes), len(tc.prefix)+1)
+				}
+				for _, envelope := range envelopes[:len(tc.prefix)] {
+					if envelope.Error != nil {
+						t.Fatalf("unexpected error before error response: %v", envelope.Error)
+					}
+				}
+				got := envelopes[len(tc.prefix)]
+				var dnsErr *Error
+				if !errors.As(got.Error, &dnsErr) || dnsErr.err != fmt.Sprintf(errXFR, rcode) {
+					t.Errorf("got error %v, want DNS transfer error for %s", got.Error, RcodeToString[rcode])
+				}
+				if len(got.RR) != len(tc.answer) {
+					t.Errorf("got %d records in error envelope, want %d", len(got.RR), len(tc.answer))
+				}
+				if _, err := tr.Conn.Write([]byte{0}); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("connection remains open after transfer channel closed: %v", err)
+				}
+			})
+		}
+	}
 }
 
 func axfrTestingSuite(t *testing.T, addrstr string) {
